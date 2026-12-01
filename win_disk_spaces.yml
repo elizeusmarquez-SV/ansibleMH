@@ -297,10 +297,12 @@
       tags: [actualizacion]
 
     - name: Actualizacion | Validar que no hubo actualizaciones fallidas
+      vars:
+        updates_failed: "{{ updates_result.failed_update_count | default(0) | int }}"
       ansible.builtin.assert:
         that:
-          - (updates_result.failed_update_count | default(0) | int) == 0
-        fail_msg: "Fallaron {{ updates_result.failed_update_count }} actualizaciones. Revisar el log de Windows Update en el host."
+          - updates_failed | int == 0
+        fail_msg: "Fallaron {{ updates_failed }} actualizaciones. Revisar el log de Windows Update en el host."
         success_msg: "Actualizaciones aplicadas sin errores"
       tags: [actualizacion]
 
