@@ -252,7 +252,7 @@
           - "{{ local_groups.output[0].users }}"
         groups_action: add
         state: present
-      no_log: true
+      no_log: false
       tags: [usuarios]
 
     - name: Usuarios | Gestionar membresia en Administradores para {{ hacienda_user }}
