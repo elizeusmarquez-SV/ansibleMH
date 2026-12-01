@@ -1,1 +1,337 @@
+Content is user-generated and unverified.
+Learn about artifacts
+---
+# =============================================================================
+# Playbook: mantenimiento_linux.yml
+# Plataforma: Red Hat Ansible Automation Platform (AAP 2.x)
+# Targets: Linux (familia RedHat: RHEL/Rocky/Alma/CentOS y familia Debian/Ubuntu)
+#
+# Tareas:
+#   1. Validar espacio en disco
+#   2. Verificar servicios criticos
+#   3. Crear usuario: hacienda
+#   4. Dejar el S.O. actualizado
+#
+# Variables recomendadas desde AAP (Survey o Extra Vars):
+#   target_hosts          -> grupo/host del inventario (default: all)
+#   disk_threshold_pct    -> % maximo de uso permitido (default: 85)
+#   fail_on_disk_alert    -> detener el host si supera el umbral (default: true)
+#   hacienda_password     -> contrasena del usuario (Survey tipo "password" o Vault)
+#   hacienda_sudo         -> dar sudo al usuario (default: false)
+#   hacienda_ssh_key      -> llave publica SSH (opcional)
+#   reboot_if_required    -> reiniciar si el update lo requiere (default: false)
+#
+# Tags disponibles: disco, servicios, usuarios, actualizacion
+# =============================================================================
+
+- name: Mantenimiento de servidores Linux
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    # ---------- Disco ----------
+    disk_threshold_pct: 85
+    fail_on_disk_alert: true
+    min_free_mb_var: 1024        # espacio libre minimo en /var para actualizar
+    disk_excluded_fstypes:
+      - tmpfs
+      - devtmpfs
+      - squashfs
+      - overlay
+      - iso9660
+      - nfs
+      - nfs4
+      - cifs
+
+    # ---------- Servicios ----------
+    start_stopped_services: true   # intenta levantar servicios caidos
+    critical_services_map:
+      RedHat:
+        - sshd
+        - crond
+        - chronyd
+        - rsyslog
+      Debian:
+        - ssh
+        - cron
+        - rsyslog
+        - systemd-timesyncd
+    critical_services_extra: []    # p.ej. ['httpd', 'postgresql'] desde AAP
+
+    # ---------- Usuario ----------
+    hacienda_user: hacienda
+    hacienda_comment: "Usuario Hacienda"
+    hacienda_shell: /bin/bash
+    hacienda_sudo: false
+    hacienda_ssh_key: ""
+    hacienda_password: ""          # pasar desde Survey (password) o Vault
+
+    # ---------- Actualizacion ----------
+    reboot_if_required: false
+    reboot_timeout: 900
+
+  tasks:
+
+    # =========================================================================
+    # 0. Validacion de plataforma
+    # =========================================================================
+    - name: Validar que el sistema operativo es soportado
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['os_family'] in ['RedHat', 'Debian']
+        fail_msg: "S.O. no soportado: {{ ansible_facts['distribution'] }} ({{ ansible_facts['os_family'] }})"
+        success_msg: "S.O. soportado: {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}"
+      tags: [always]
+
+    # =========================================================================
+    # 1. VALIDAR ESPACIO EN DISCO
+    # =========================================================================
+    - name: Disco | Calcular uso de cada filesystem
+      ansible.builtin.set_fact:
+        disk_report: >-
+          {{ disk_report | default([]) + [{
+               'mount': item.mount,
+               'device': item.device,
+               'fstype': item.fstype,
+               'size_gb': ((item.size_total | int) / 1073741824) | round(2),
+               'free_gb': ((item.size_available | int) / 1073741824) | round(2),
+               'used_pct': (100 - ((item.size_available | int) * 100 / (item.size_total | int))) | round(1)
+             }] }}
+      loop: "{{ ansible_facts['mounts'] }}"
+      loop_control:
+        label: "{{ item.mount }}"
+      when:
+        - item.fstype not in disk_excluded_fstypes
+        - (item.size_total | int) > 0
+      tags: [disco]
+
+    - name: Disco | Identificar filesystems sobre el umbral
+      ansible.builtin.set_fact:
+        disk_alerts: "{{ disk_report | default([]) | selectattr('used_pct', '>=', disk_threshold_pct | float) | list }}"
+      tags: [disco]
+
+    - name: Disco | Mostrar reporte de uso
+      ansible.builtin.debug:
+        msg: "{{ item.mount }} ({{ item.device }}): {{ item.used_pct }}% usado - libre {{ item.free_gb }} GB de {{ item.size_gb }} GB"
+      loop: "{{ disk_report | default([]) }}"
+      loop_control:
+        label: "{{ item.mount }}"
+      tags: [disco]
+
+    - name: Disco | Validar umbral de uso ({{ disk_threshold_pct }}%)
+      ansible.builtin.assert:
+        that:
+          - disk_alerts | length == 0
+        fail_msg: >-
+          ALERTA: filesystems sobre {{ disk_threshold_pct }}%:
+          {{ disk_alerts | map(attribute='mount') | join(', ') }}
+        success_msg: "Todos los filesystems estan por debajo de {{ disk_threshold_pct }}%"
+      when: fail_on_disk_alert | bool
+      tags: [disco]
+
+    - name: Disco | Advertencia de umbral (modo no bloqueante)
+      ansible.builtin.debug:
+        msg: "ADVERTENCIA: filesystems sobre {{ disk_threshold_pct }}%: {{ disk_alerts | map(attribute='mount') | join(', ') }}"
+      when:
+        - not (fail_on_disk_alert | bool)
+        - disk_alerts | length > 0
+      tags: [disco]
+
+    - name: Disco | Validar espacio libre minimo en /var para actualizar
+      vars:
+        var_mount: >-
+          {{ (ansible_facts['mounts'] | selectattr('mount', 'equalto', '/var') | list)
+             or (ansible_facts['mounts'] | selectattr('mount', 'equalto', '/') | list) }}
+      ansible.builtin.assert:
+        that:
+          - (var_mount[0].size_available | int) >= (min_free_mb_var | int) * 1048576
+        fail_msg: "Espacio insuficiente en {{ var_mount[0].mount }} para actualizar (minimo {{ min_free_mb_var }} MB)"
+        success_msg: "Espacio suficiente en {{ var_mount[0].mount }} para actualizar"
+      tags: [disco, actualizacion]
+
+    # =========================================================================
+    # 2. VERIFICAR SERVICIOS CRITICOS
+    # =========================================================================
+    - name: Servicios | Recolectar estado de servicios
+      ansible.builtin.service_facts:
+      tags: [servicios]
+
+    - name: Servicios | Definir lista de servicios criticos para este S.O.
+      ansible.builtin.set_fact:
+        critical_services: >-
+          {{ (critical_services_map[ansible_facts['os_family']] | default([]))
+             + critical_services_extra }}
+      tags: [servicios]
+
+    - name: Servicios | Mostrar estado actual
+      ansible.builtin.debug:
+        msg: >-
+          {{ item }}: {{ ansible_facts.services[item ~ '.service'].state
+             if (item ~ '.service') in ansible_facts.services else 'NO INSTALADO' }}
+      loop: "{{ critical_services }}"
+      tags: [servicios]
+
+    - name: Servicios | Levantar y habilitar servicios detenidos
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop: "{{ critical_services }}"
+      when:
+        - start_stopped_services | bool
+        - (item ~ '.service') in ansible_facts.services
+        - ansible_facts.services[item ~ '.service'].state != 'running'
+      register: services_started
+      tags: [servicios]
+
+    - name: Servicios | Refrescar estado despues de la remediacion
+      ansible.builtin.service_facts:
+      tags: [servicios]
+
+    - name: Servicios | Validar que todos los servicios criticos estan corriendo
+      ansible.builtin.assert:
+        that:
+          - (item ~ '.service') in ansible_facts.services
+          - ansible_facts.services[item ~ '.service'].state == 'running'
+        fail_msg: "Servicio critico {{ item }} NO esta corriendo o no esta instalado"
+        success_msg: "Servicio {{ item }} OK (running)"
+        quiet: true
+      loop: "{{ critical_services }}"
+      tags: [servicios]
+
+    # =========================================================================
+    # 3. CREAR USUARIO: hacienda
+    # =========================================================================
+    - name: Usuarios | Crear grupo {{ hacienda_user }}
+      ansible.builtin.group:
+        name: "{{ hacienda_user }}"
+        state: present
+      tags: [usuarios]
+
+    - name: Usuarios | Crear usuario {{ hacienda_user }}
+      ansible.builtin.user:
+        name: "{{ hacienda_user }}"
+        comment: "{{ hacienda_comment }}"
+        group: "{{ hacienda_user }}"
+        shell: "{{ hacienda_shell }}"
+        create_home: true
+        state: present
+        password: >-
+          {{ (hacienda_password | password_hash('sha512', 65534 | random(seed=inventory_hostname) | string))
+             if hacienda_password | length > 0 else omit }}
+        update_password: on_create
+      no_log: true
+      tags: [usuarios]
+
+    - name: Usuarios | Instalar llave SSH autorizada
+      ansible.posix.authorized_key:
+        user: "{{ hacienda_user }}"
+        key: "{{ hacienda_ssh_key }}"
+        state: present
+      when: hacienda_ssh_key | length > 0
+      tags: [usuarios]
+
+    - name: Usuarios | Configurar sudo para {{ hacienda_user }}
+      ansible.builtin.copy:
+        dest: "/etc/sudoers.d/{{ hacienda_user }}"
+        content: "{{ hacienda_user }} ALL=(ALL) ALL\n"
+        owner: root
+        group: root
+        mode: "0440"
+        validate: /usr/sbin/visudo -cf %s
+      when: hacienda_sudo | bool
+      tags: [usuarios]
+
+    - name: Usuarios | Remover sudo si no esta habilitado
+      ansible.builtin.file:
+        path: "/etc/sudoers.d/{{ hacienda_user }}"
+        state: absent
+      when: not (hacienda_sudo | bool)
+      tags: [usuarios]
+
+    # =========================================================================
+    # 4. ACTUALIZAR EL SISTEMA OPERATIVO
+    # =========================================================================
+    # ---- Familia RedHat ----
+    - name: Actualizacion | Actualizar todos los paquetes (RedHat)  # noqa: package-latest
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        update_cache: true
+      register: update_result_rh
+      when: ansible_facts['os_family'] == 'RedHat'
+      tags: [actualizacion]
+
+    - name: Actualizacion | Asegurar dnf-utils para needs-restarting (RedHat)
+      ansible.builtin.dnf:
+        name: dnf-utils
+        state: present
+      when: ansible_facts['os_family'] == 'RedHat'
+      tags: [actualizacion]
+
+    - name: Actualizacion | Verificar si se requiere reinicio (RedHat)
+      ansible.builtin.command: needs-restarting -r
+      register: needs_reboot_rh
+      changed_when: false
+      failed_when: needs_reboot_rh.rc not in [0, 1]
+      when: ansible_facts['os_family'] == 'RedHat'
+      tags: [actualizacion]
+
+    # ---- Familia Debian ----
+    - name: Actualizacion | Actualizar todos los paquetes (Debian/Ubuntu)
+      ansible.builtin.apt:
+        upgrade: dist
+        update_cache: true
+        cache_valid_time: 3600
+        autoremove: true
+      register: update_result_deb
+      when: ansible_facts['os_family'] == 'Debian'
+      tags: [actualizacion]
+
+    - name: Actualizacion | Verificar si se requiere reinicio (Debian/Ubuntu)
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: needs_reboot_deb
+      when: ansible_facts['os_family'] == 'Debian'
+      tags: [actualizacion]
+
+    # ---- Comun ----
+    - name: Actualizacion | Determinar si el host requiere reinicio
+      ansible.builtin.set_fact:
+        reboot_needed: >-
+          {{ (ansible_facts['os_family'] == 'RedHat' and needs_reboot_rh.rc | default(0) == 1)
+             or (ansible_facts['os_family'] == 'Debian' and needs_reboot_deb.stat.exists | default(false)) }}
+      tags: [actualizacion]
+
+    - name: Actualizacion | Reiniciar el servidor
+      ansible.builtin.reboot:
+        msg: "Reinicio por actualizacion de S.O. via Ansible Automation Platform"
+        reboot_timeout: "{{ reboot_timeout }}"
+      when:
+        - reboot_needed | bool
+        - reboot_if_required | bool
+      tags: [actualizacion]
+
+    - name: Actualizacion | Aviso de reinicio pendiente
+      ansible.builtin.debug:
+        msg: "ATENCION: {{ inventory_hostname }} requiere reinicio. Ejecutar con reboot_if_required=true en una ventana de mantenimiento."
+      when:
+        - reboot_needed | bool
+        - not (reboot_if_required | bool)
+      tags: [actualizacion]
+
+    # =========================================================================
+    # RESUMEN
+    # =========================================================================
+    - name: Resumen de ejecucion
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }} - {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}"
+          - "Disco: {{ 'OK' if (disk_alerts | default([]) | length == 0) else 'ALERTA en ' ~ (disk_alerts | map(attribute='mount') | join(', ')) }}"
+          - "Servicios verificados: {{ critical_services | default([]) | join(', ') }}"
+          - "Usuario {{ hacienda_user }}: presente (sudo={{ hacienda_sudo }})"
+          - "Paquetes actualizados: {{ (update_result_rh.changed | default(false)) or (update_result_deb.changed | default(false)) }}"
+          - "Reinicio requerido: {{ reboot_needed | default(false) }}"
+      tags: [always]
 
