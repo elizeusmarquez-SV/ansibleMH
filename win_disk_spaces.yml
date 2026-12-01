@@ -55,7 +55,7 @@
     hacienda_user: hacienda
     hacienda_fullname: "Usuario Hacienda"
     hacienda_description: "Cuenta creada por Ansible Automation Platform"
-    hacienda_password: ""          # pasar desde Survey (password) o Vault
+    hacienda_password: "123456"          # pasar desde Survey (password) o Vault
     hacienda_admin: false
     hacienda_password_never_expires: false
     hacienda_change_password_at_logon: false
