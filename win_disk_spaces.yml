@@ -1,0 +1,327 @@
+---
+# =============================================================================
+# Playbook: mantenimiento_windows.yml
+# Plataforma: Red Hat Ansible Automation Platform (AAP 2.x)
+# Targets: Windows Server 2016/2019/2022/2025 y Windows 10/11 (via WinRM o SSH)
+#
+# Tareas:
+#   1. Verificar uso de CPU
+#   2. Chequear servicios de Windows
+#   3. Crear usuario: hacienda
+#   4. Dejar el S.O. actualizado
+#
+# Variables recomendadas desde AAP (Survey o Extra Vars):
+#   target_hosts          -> grupo/host del inventario (default: all)
+#   cpu_threshold_pct     -> % maximo de CPU promedio permitido (default: 85)
+#   fail_on_cpu_alert     -> detener el host si supera el umbral (default: false)
+#   hacienda_password     -> contrasena del usuario (Survey tipo "password" o Vault)
+#   hacienda_admin        -> agregar al grupo Administradores (default: false)
+#   update_categories     -> categorias de Windows Update a instalar
+#   reboot_if_required    -> reiniciar si las actualizaciones lo requieren (default: false)
+#
+# Tags disponibles: cpu, servicios, usuarios, actualizacion
+# Requiere: coleccion ansible.windows (incluida en el EE soportado de AAP)
+# =============================================================================
+
+- name: Mantenimiento de servidores Windows
+  hosts: "{{ target_hosts | default('all') }}"
+  gather_facts: true
+
+  vars:
+    # ---------- CPU ----------
+    cpu_threshold_pct: 85
+    fail_on_cpu_alert: false
+    cpu_samples: 5                 # numero de muestras
+    cpu_sample_interval: 2         # segundos entre muestras
+    cpu_top_processes: 5
+
+    # ---------- Servicios ----------
+    start_stopped_services: true
+    critical_services:
+      - WinRM                      # Administracion remota (Ansible)
+      - EventLog                   # Registro de eventos
+      - Dnscache                   # Cliente DNS
+      - LanmanServer               # Servidor (recursos compartidos)
+      - LanmanWorkstation          # Estacion de trabajo
+      - W32Time                    # Hora de Windows
+      - RpcSs                      # Llamada a procedimiento remoto
+      - Schedule                   # Programador de tareas
+      - CryptSvc                   # Servicios criptograficos
+      - BFE                        # Motor de filtrado base (Firewall)
+      - mpssvc                     # Firewall de Windows Defender
+    critical_services_extra: []    # p.ej. ['MSSQLSERVER', 'W3SVC'] desde AAP
+
+    # ---------- Usuario ----------
+    hacienda_user: hacienda
+    hacienda_fullname: "Usuario Hacienda"
+    hacienda_description: "Cuenta creada por Ansible Automation Platform"
+    hacienda_password: ""          # pasar desde Survey (password) o Vault
+    hacienda_admin: false
+    hacienda_password_never_expires: false
+    hacienda_change_password_at_logon: false
+
+    # ---------- Actualizacion ----------
+    update_categories:
+      - SecurityUpdates
+      - CriticalUpdates
+      - UpdateRollups
+      - Updates
+      - DefinitionUpdates
+    reboot_if_required: false
+    reboot_timeout: 3600
+
+  tasks:
+
+    # =========================================================================
+    # 0. Validacion de plataforma
+    # =========================================================================
+    - name: Validar que el target es Windows
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['os_family'] == 'Windows'
+        fail_msg: "Este playbook es solo para Windows. Detectado: {{ ansible_facts['os_family'] }}"
+        success_msg: "{{ ansible_facts['os_name'] | default('Windows') }} - build {{ ansible_facts['os_version'] | default('n/d') }}"
+      tags: [always]
+
+    # =========================================================================
+    # 1. VERIFICAR USO DE CPU
+    # =========================================================================
+    - name: CPU | Medir uso de CPU y procesos principales
+      ansible.windows.win_powershell:
+        parameters:
+          Samples: "{{ cpu_samples | int }}"
+          Interval: "{{ cpu_sample_interval | int }}"
+          Top: "{{ cpu_top_processes | int }}"
+        script: |
+          param([int]$Samples, [int]$Interval, [int]$Top)
+          $Ansible.Changed = $false
+          $values = for ($i = 0; $i -lt $Samples; $i++) {
+              (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+              if ($i -lt $Samples - 1) { Start-Sleep -Seconds $Interval }
+          }
+          $stats = $values | Measure-Object -Average -Maximum
+          $cores = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+          # Clases CIM no localizadas: funciona en Windows en espanol o ingles
+          $procs = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process |
+              Where-Object { $_.Name -notin @('_Total', 'Idle') } |
+              Sort-Object PercentProcessorTime -Descending |
+              Select-Object -First $Top |
+              ForEach-Object {
+                  [pscustomobject]@{
+                      name    = $_.Name
+                      pid     = $_.IDProcess
+                      cpu_pct = [math]::Round($_.PercentProcessorTime / $cores, 1)
+                      mem_mb  = [math]::Round($_.WorkingSetPrivate / 1MB, 1)
+                  }
+              }
+          [pscustomobject]@{
+              average       = [math]::Round($stats.Average, 1)
+              maximum       = [math]::Round($stats.Maximum, 1)
+              logical_cores = $cores
+              samples       = @($values)
+              top_processes = @($procs)
+          }
+      register: cpu_check
+      tags: [cpu]
+
+    - name: CPU | Guardar resultado
+      ansible.builtin.set_fact:
+        cpu_result: "{{ cpu_check.output[0] }}"
+      tags: [cpu]
+
+    - name: CPU | Mostrar reporte
+      ansible.builtin.debug:
+        msg:
+          - "CPU promedio: {{ cpu_result.average }}% | pico: {{ cpu_result.maximum }}% | nucleos logicos: {{ cpu_result.logical_cores }}"
+          - "Muestras: {{ cpu_result.samples | join('%, ') }}%"
+          - "Top procesos:"
+          - "{{ cpu_result.top_processes }}"
+      tags: [cpu]
+
+    - name: CPU | Validar umbral de uso ({{ cpu_threshold_pct }}%)
+      ansible.builtin.assert:
+        that:
+          - (cpu_result.average | float) < (cpu_threshold_pct | float)
+        fail_msg: "ALERTA: CPU promedio {{ cpu_result.average }}% supera el umbral de {{ cpu_threshold_pct }}%"
+        success_msg: "CPU OK: {{ cpu_result.average }}% (umbral {{ cpu_threshold_pct }}%)"
+      when: fail_on_cpu_alert | bool
+      tags: [cpu]
+
+    - name: CPU | Advertencia de umbral (modo no bloqueante)
+      ansible.builtin.debug:
+        msg: "ADVERTENCIA: CPU promedio {{ cpu_result.average }}% supera el umbral de {{ cpu_threshold_pct }}%"
+      when:
+        - not (fail_on_cpu_alert | bool)
+        - (cpu_result.average | float) >= (cpu_threshold_pct | float)
+      tags: [cpu]
+
+    # =========================================================================
+    # 2. CHEQUEAR SERVICIOS DE WINDOWS
+    # =========================================================================
+    - name: Servicios | Definir lista de servicios criticos
+      ansible.builtin.set_fact:
+        services_to_check: "{{ critical_services + critical_services_extra }}"
+      tags: [servicios]
+
+    - name: Servicios | Obtener estado de servicios
+      ansible.windows.win_service_info:
+        name: "{{ item }}"
+      loop: "{{ services_to_check }}"
+      register: svc_info
+      tags: [servicios]
+
+    - name: Servicios | Mostrar estado actual
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.item }}: {{ (item.services[0].state ~ ' (inicio: ' ~ item.services[0].start_mode ~ ')')
+             if item.exists else 'NO INSTALADO' }}
+      loop: "{{ svc_info.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      tags: [servicios]
+
+    - name: Servicios | Levantar servicios detenidos
+      ansible.windows.win_service:
+        name: "{{ item.item }}"
+        state: started
+      loop: "{{ svc_info.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - start_stopped_services | bool
+        - item.exists
+        - item.services[0].state != 'started'
+        - item.services[0].start_mode != 'disabled'
+      tags: [servicios]
+
+    - name: Servicios | Refrescar estado despues de la remediacion
+      ansible.windows.win_service_info:
+        name: "{{ item }}"
+      loop: "{{ services_to_check }}"
+      register: svc_info_after
+      tags: [servicios]
+
+    - name: Servicios | Validar que todos los servicios criticos estan corriendo
+      ansible.builtin.assert:
+        that:
+          - item.exists
+          - item.services[0].state == 'started'
+        fail_msg: >-
+          Servicio critico {{ item.item }} NO esta corriendo
+          ({{ item.services[0].state ~ ', inicio: ' ~ item.services[0].start_mode if item.exists else 'no instalado' }})
+        success_msg: "Servicio {{ item.item }} OK (running)"
+        quiet: true
+      loop: "{{ svc_info_after.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      tags: [servicios]
+
+    # =========================================================================
+    # 3. CREAR USUARIO: hacienda
+    # =========================================================================
+    - name: Usuarios | Validar que se recibio la contrasena
+      ansible.builtin.assert:
+        that:
+          - hacienda_password | length > 0
+        fail_msg: "Debe proporcionar hacienda_password (Survey o Vault). Windows no permite crear la cuenta sin contrasena bajo la politica por defecto."
+        quiet: true
+      tags: [usuarios]
+
+    - name: Usuarios | Resolver nombres locales de grupos (independiente del idioma)
+      ansible.windows.win_powershell:
+        script: |
+          $Ansible.Changed = $false
+          [pscustomobject]@{
+              users  = (Get-LocalGroup -SID 'S-1-5-32-545').Name   # Usuarios / Users
+              admins = (Get-LocalGroup -SID 'S-1-5-32-544').Name   # Administradores / Administrators
+          }
+      register: local_groups
+      tags: [usuarios]
+
+    - name: Usuarios | Crear usuario local {{ hacienda_user }}
+      ansible.windows.win_user:
+        name: "{{ hacienda_user }}"
+        fullname: "{{ hacienda_fullname }}"
+        description: "{{ hacienda_description }}"
+        password: "{{ hacienda_password }}"
+        update_password: on_create
+        password_never_expires: "{{ hacienda_password_never_expires | bool }}"
+        password_expired: "{{ hacienda_change_password_at_logon | bool }}"
+        account_disabled: false
+        groups:
+          - "{{ local_groups.output[0].users }}"
+        groups_action: add
+        state: present
+      no_log: true
+      tags: [usuarios]
+
+    - name: Usuarios | Gestionar membresia en Administradores para {{ hacienda_user }}
+      ansible.windows.win_group_membership:
+        name: "{{ local_groups.output[0].admins }}"
+        members:
+          - "{{ hacienda_user }}"
+        state: "{{ 'present' if hacienda_admin | bool else 'absent' }}"
+      tags: [usuarios]
+
+    # =========================================================================
+    # 4. ACTUALIZAR EL SISTEMA OPERATIVO
+    # =========================================================================
+    - name: Actualizacion | Buscar actualizaciones disponibles
+      ansible.windows.win_updates:
+        category_names: "{{ update_categories }}"
+        state: searched
+      register: updates_search
+      tags: [actualizacion]
+
+    - name: Actualizacion | Mostrar actualizaciones pendientes
+      ansible.builtin.debug:
+        msg: "{{ updates_search.found_update_count }} actualizaciones disponibles: {{ updates_search.updates.values() | map(attribute='title') | list }}"
+      tags: [actualizacion]
+
+    - name: Actualizacion | Instalar actualizaciones
+      ansible.windows.win_updates:
+        category_names: "{{ update_categories }}"
+        state: installed
+        reboot: "{{ reboot_if_required | bool }}"
+        reboot_timeout: "{{ reboot_timeout | int }}"
+      register: updates_result
+      when: updates_search.found_update_count | int > 0
+      tags: [actualizacion]
+
+    - name: Actualizacion | Mostrar resultado
+      ansible.builtin.debug:
+        msg:
+          - "Instaladas: {{ updates_result.installed_update_count | default(0) }}"
+          - "Fallidas: {{ updates_result.failed_update_count | default(0) }}"
+          - "Reinicio pendiente: {{ updates_result.reboot_required | default(false) }}"
+      tags: [actualizacion]
+
+    - name: Actualizacion | Validar que no hubo actualizaciones fallidas
+      ansible.builtin.assert:
+        that:
+          - (updates_result.failed_update_count | default(0) | int) == 0
+        fail_msg: "Fallaron {{ updates_result.failed_update_count }} actualizaciones. Revisar el log de Windows Update en el host."
+        success_msg: "Actualizaciones aplicadas sin errores"
+      tags: [actualizacion]
+
+    - name: Actualizacion | Aviso de reinicio pendiente
+      ansible.builtin.debug:
+        msg: "ATENCION: {{ inventory_hostname }} requiere reinicio. Ejecutar con reboot_if_required=true en una ventana de mantenimiento."
+      when:
+        - updates_result.reboot_required | default(false) | bool
+        - not (reboot_if_required | bool)
+      tags: [actualizacion]
+
+    # =========================================================================
+    # RESUMEN
+    # =========================================================================
+    - name: Resumen de ejecucion
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }} - {{ ansible_facts['os_name'] | default('Windows') }}"
+          - "CPU promedio: {{ cpu_result.average | default('no evaluado') }}%"
+          - "Servicios verificados: {{ services_to_check | default([]) | join(', ') }}"
+          - "Usuario {{ hacienda_user }}: presente (admin={{ hacienda_admin }})"
+          - "Actualizaciones instaladas: {{ updates_result.installed_update_count | default(0) }}"
+          - "Reinicio pendiente: {{ updates_result.reboot_required | default(false) }}"
+      tags: [always]
